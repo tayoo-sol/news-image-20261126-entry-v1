@@ -1,59 +1,54 @@
 // The World in One Day — Thursday 26 November 2026.
-// A program that draws a one-page newspaper front page summing up 26 November
-// 2026 in 50 sourced stories across 7 regions, with a drawn world map, a UTC
-// timeline, a by-the-numbers strip and a date check. Node 22, standard library
-// only: no network, no files read, deterministic output (same bytes every run).
-//
-// Run: mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-// Output: /output/entry.png (or $MAKEFUN_OUTPUT_DIR/entry.png), 1024x1024 PNG.
+// A dense newspaper front page drawn from scratch: 50 stories, 7 regions,
+// a world map with every story dotted, a by-the-numbers strip, a 10-moment
+// UTC timeline and a date check. Standard library only, no network, no reads.
+// Deterministic: the same input always produces the same PNG bytes.
 
-import { deflateSync } from 'node:zlib';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import * as fs from "node:fs";
+import * as zlib from "node:zlib";
 
 const W = 1024;
 const H = 1024;
+const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
-// ---------------------------------------------------------------- palette
-const PAPER = [246, 241, 227];
-const INK = [25, 25, 25];
-const RED = [178, 35, 27];
-const GOLD = [176, 132, 20];
-const BLUE = [31, 78, 121];
-const TEAL = [14, 107, 107];
-const GREY = [120, 116, 104];
-const LAND = [214, 205, 182];
-const LANDLINE = [150, 140, 115];
-const LIGHT = [255, 253, 245];
+// ---- palette (paper, ink, red, gold, blue water, grey meta, tan land) ----
+const PAPER = [247, 240, 220];
+const INK = [20, 18, 16];
+const RED = [176, 32, 32];
+const GOLD = [217, 164, 22];
+const WATER = [168, 200, 220];
+const GREY = [107, 101, 88];
+const TAN = [216, 196, 154];
+const TANLINE = [150, 128, 90];
+const LIGHTLINE = [190, 178, 150];
 
-// ---------------------------------------------------------------- PNG out
-const CRC_TABLE: number[] = [];
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  CRC_TABLE[n] = c >>> 0;
-}
-function crc32(buf: Buffer): number {
+// ---- CRC32 + PNG encoder (RGB, 8-bit, filter 0 per scanline) ----
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf) {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-function chunk(type: string, data: Buffer): Buffer {
+
+function pngChunk(type, data) {
   const out = Buffer.alloc(12 + data.length);
   out.writeUInt32BE(data.length, 0);
-  out.write(type, 4, 'ascii');
+  out.write(type, 4, "ascii");
   data.copy(out, 8);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, 'ascii'), data])), 0);
-  crc.copy(out, 8 + data.length);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
   return out;
 }
-function encodePNG(rgb: Buffer, w: number, h: number): Buffer {
-  const raw = Buffer.alloc(h * (1 + w * 3));
-  for (let y = 0; y < h; y++) {
-    raw[y * (1 + w * 3)] = 0; // filter: none
-    rgb.copy(raw, y * (1 + w * 3) + 1, y * w * 3, (y + 1) * w * 3);
-  }
+
+function encodePng(rgb, w, h) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
   ihdr.writeUInt32BE(h, 4);
@@ -62,552 +57,616 @@ function encodePNG(rgb: Buffer, w: number, h: number): Buffer {
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
-  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const raw = Buffer.alloc(h * (1 + w * 3));
+  for (let y = 0; y < h; y++) {
+    raw[y * (1 + w * 3)] = 0;
+    raw.set(rgb.subarray(y * w * 3, (y + 1) * w * 3), y * (1 + w * 3) + 1);
+  }
+  const idat = zlib.deflateSync(raw, { level: 9 });
   return Buffer.concat([
-    sig,
-    chunk('IHDR', ihdr),
-    chunk('IDAT', deflateSync(raw, { level: 9 })),
-    chunk('IEND', Buffer.alloc(0)),
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
-// ---------------------------------------------------------------- canvas
-type RGB = [number, number, number];
-class Canvas {
-  buf: Buffer;
-  w: number;
-  h: number;
-  constructor(w: number, h: number, bg: RGB) {
-    this.w = w;
-    this.h = h;
-    this.buf = Buffer.alloc(w * h * 3);
-    for (let i = 0; i < w * h; i++) {
-      this.buf[i * 3] = bg[0];
-      this.buf[i * 3 + 1] = bg[1];
-      this.buf[i * 3 + 2] = bg[2];
-    }
-  }
-  px(x: number, y: number, c: RGB): void {
-    if (x < 0 || y < 0 || x >= this.w || y >= this.h) return;
-    const i = (y * this.w + x) * 3;
-    this.buf[i] = c[0];
-    this.buf[i + 1] = c[1];
-    this.buf[i + 2] = c[2];
-  }
-  rect(x: number, y: number, w: number, h: number, c: RGB): void {
-    for (let yy = y; yy < y + h; yy++)
-      for (let xx = x; xx < x + w; xx++) this.px(xx, yy, c);
-  }
-  hline(x0: number, x1: number, y: number, c: RGB): void {
-    for (let x = x0; x <= x1; x++) this.px(x, y, c);
-  }
-  vline(x: number, y0: number, y1: number, c: RGB): void {
-    for (let y = y0; y <= y1; y++) this.px(x, y, c);
-  }
-  line(x0: number, y0: number, x1: number, y1: number, c: RGB): void {
-    const dx = Math.abs(x1 - x0);
-    const dy = -Math.abs(y1 - y0);
-    const sx = x0 < x1 ? 1 : -1;
-    const sy = y0 < y1 ? 1 : -1;
-    let err = dx + dy;
-    let x = x0;
-    let y = y0;
-    for (;;) {
-      this.px(x, y, c);
-      if (x === x1 && y === y1) break;
-      const e2 = 2 * err;
-      if (e2 >= dy) { err += dy; x += sx; }
-      if (e2 <= dx) { err += dx; y += sy; }
-    }
-  }
-  circle(cx: number, cy: number, r: number, c: RGB): void {
-    for (let y = -r; y <= r; y++)
-      for (let x = -r; x <= r; x++)
-        if (x * x + y * y <= r * r) this.px(cx + x, cy + y, c);
-  }
-  ring(cx: number, cy: number, r: number, c: RGB): void {
-    for (let a = 0; a < 360; a += 4) {
-      const rad = (a * Math.PI) / 180;
-      this.px(Math.round(cx + r * Math.cos(rad)), Math.round(cy + r * Math.sin(rad)), c);
-    }
-  }
-  // Filled triangle (scanline).
-  tri(x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, c: RGB): void {
-    const minY = Math.min(y0, y1, y2);
-    const maxY = Math.max(y0, y1, y2);
-    for (let y = minY; y <= maxY; y++) {
-      const xs: number[] = [];
-      const edges: Array<[number, number, number, number]> = [[x0, y0, x1, y1], [x1, y1, x2, y2], [x2, y2, x0, y0]];
-      for (const [ax, ay, bx, by] of edges) {
-        if ((ay <= y && by > y) || (by <= y && ay > y)) {
-          xs.push(ax + ((y - ay) * (bx - ax)) / (by - ay));
-        }
-      }
-      if (xs.length >= 2) {
-        const lo = Math.ceil(Math.min(xs[0], xs[1]));
-        const hi = Math.floor(Math.max(xs[0], xs[1]));
-        for (let x = lo; x <= hi; x++) this.px(x, y, c);
-      }
-    }
-  }
-  // Filled polygon (scanline, even-odd).
-  poly(pts: Array<[number, number]>, c: RGB): void {
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const [, y] of pts) { if (y < minY) minY = y; if (y > maxY) maxY = y; }
-    for (let y = Math.ceil(minY); y <= Math.floor(maxY); y++) {
-      const xs: number[] = [];
-      for (let i = 0; i < pts.length; i++) {
-        const [ax, ay] = pts[i];
-        const [bx, by] = pts[(i + 1) % pts.length];
-        if ((ay <= y && by > y) || (by <= y && ay > y)) {
-          xs.push(ax + ((y - ay) * (bx - ax)) / (by - ay));
-        }
-      }
-      xs.sort((a, b) => a - b);
-      for (let k = 0; k + 1 < xs.length; k += 2) {
-        for (let x = Math.ceil(xs[k]); x <= Math.floor(xs[k + 1]); x++) this.px(x, y, c);
-      }
-    }
-    // Outline.
-    for (let i = 0; i < pts.length; i++) {
-      const [ax, ay] = pts[i];
-      const [bx, by] = pts[(i + 1) % pts.length];
-      this.line(ax, ay, bx, by, LANDLINE);
-    }
-  }
-  star(cx: number, cy: number, r: number, c: RGB): void {
-    // 5-point star, filled by triangles from the centre.
-    const pts: Array<[number, number]> = [];
-    for (let i = 0; i < 10; i++) {
-      const rad = (Math.PI / 5) * i - Math.PI / 2;
-      const rr = i % 2 === 0 ? r : Math.round(r * 0.45);
-      pts.push([Math.round(cx + rr * Math.cos(rad)), Math.round(cy + rr * Math.sin(rad))]);
-    }
-    for (let i = 0; i < 10; i++) {
-      this.tri(cx, cy, pts[i][0], pts[i][1], pts[(i + 1) % 10][0], pts[(i + 1) % 10][1], c);
+// ---- raster canvas ----
+const px = new Uint8Array(W * H * 3);
+for (let i = 0; i < W * H; i++) {
+  px[i * 3] = PAPER[0];
+  px[i * 3 + 1] = PAPER[1];
+  px[i * 3 + 2] = PAPER[2];
+}
+
+function dot(x, y, c) {
+  const xi = Math.round(x);
+  const yi = Math.round(y);
+  if (xi < 0 || yi < 0 || xi >= W || yi >= H) return;
+  const o = (yi * W + xi) * 3;
+  px[o] = c[0];
+  px[o + 1] = c[1];
+  px[o + 2] = c[2];
+}
+
+function box(x, y, w, h, c) {
+  const x0 = Math.max(0, Math.round(x));
+  const y0 = Math.max(0, Math.round(y));
+  const x1 = Math.min(W, Math.round(x + w));
+  const y1 = Math.min(H, Math.round(y + h));
+  for (let yy = y0; yy < y1; yy++) {
+    for (let xx = x0; xx < x1; xx++) {
+      const o = (yy * W + xx) * 3;
+      px[o] = c[0];
+      px[o + 1] = c[1];
+      px[o + 2] = c[2];
     }
   }
 }
 
-// ---------------------------------------------------------------- 5x7 font
-// Each glyph: 7 rows, each a 5-bit number (bit 4 = leftmost pixel).
-const FONT: Record<string, number[]> = {
-  A: [14, 17, 17, 31, 17, 17, 17], B: [30, 17, 17, 30, 17, 17, 30],
-  C: [14, 17, 16, 16, 16, 17, 14], D: [30, 17, 17, 17, 17, 17, 30],
-  E: [31, 16, 16, 30, 16, 16, 31], F: [31, 16, 16, 30, 16, 16, 16],
-  G: [14, 17, 16, 23, 17, 17, 15], H: [17, 17, 17, 31, 17, 17, 17],
-  I: [14, 4, 4, 4, 4, 4, 14], J: [7, 2, 2, 2, 2, 18, 12],
-  K: [17, 18, 20, 24, 20, 18, 17], L: [16, 16, 16, 16, 16, 16, 31],
-  M: [17, 27, 21, 21, 17, 17, 17], N: [17, 25, 21, 19, 17, 17, 17],
-  O: [14, 17, 17, 17, 17, 17, 14], P: [30, 17, 17, 30, 16, 16, 16],
-  Q: [14, 17, 17, 17, 21, 18, 13], R: [30, 17, 17, 30, 20, 18, 17],
-  S: [15, 16, 16, 14, 1, 1, 30], T: [31, 4, 4, 4, 4, 4, 4],
-  U: [17, 17, 17, 17, 17, 17, 14], V: [17, 17, 17, 17, 17, 10, 4],
-  W: [17, 17, 17, 21, 21, 21, 10], X: [17, 17, 10, 4, 10, 17, 17],
-  Y: [17, 17, 10, 4, 4, 4, 4], Z: [31, 1, 2, 4, 8, 16, 31],
-  '0': [14, 17, 19, 21, 25, 17, 14], '1': [4, 12, 4, 4, 4, 4, 14],
-  '2': [14, 17, 1, 6, 8, 16, 31], '3': [31, 2, 4, 2, 1, 17, 14],
-  '4': [2, 6, 10, 18, 31, 2, 2], '5': [31, 16, 30, 1, 1, 17, 14],
-  '6': [14, 16, 30, 17, 17, 17, 14], '7': [31, 1, 2, 4, 8, 8, 8],
-  '8': [14, 17, 17, 14, 17, 17, 14], '9': [14, 17, 17, 15, 1, 1, 14],
-  ' ': [0, 0, 0, 0, 0, 0, 0], '.': [0, 0, 0, 0, 0, 12, 12],
-  ',': [0, 0, 0, 0, 12, 4, 8], ':': [0, 12, 12, 0, 12, 12, 0],
-  ';': [0, 12, 12, 0, 12, 4, 8], '-': [0, 0, 0, 31, 0, 0, 0],
-  '(': [2, 4, 8, 8, 8, 4, 2], ')': [8, 4, 2, 2, 2, 4, 8],
-  '/': [1, 1, 2, 2, 4, 8, 16], '%': [25, 25, 2, 4, 8, 19, 19],
-  $: [4, 15, 20, 14, 5, 30, 4], "'": [4, 4, 8, 0, 0, 0, 0],
-  '!': [4, 4, 4, 4, 4, 0, 4], '?': [14, 17, 1, 6, 4, 0, 4],
-  '+': [0, 4, 4, 31, 4, 4, 0], '=': [0, 0, 31, 0, 31, 0, 0],
-  '&': [12, 18, 20, 8, 21, 18, 13], '"': [10, 10, 10, 0, 0, 0, 0],
-  '•': [0, 0, 14, 14, 14, 0, 0], '[': [14, 8, 8, 8, 8, 8, 14],
-  ']': [14, 2, 2, 2, 2, 2, 14],
+function hline(x, y, w, c, th = 1) {
+  box(x, y, w, th, c);
+}
+
+function vline(x, y, h, c, th = 1) {
+  box(x, y, th, h, c);
+}
+
+function seg(x0, y0, x1, y1, c) {
+  // Bresenham
+  let ax = Math.round(x0);
+  let ay = Math.round(y0);
+  const bx = Math.round(x1);
+  const by = Math.round(y1);
+  const dx = Math.abs(bx - ax);
+  const dy = -Math.abs(by - ay);
+  const sx = ax < bx ? 1 : -1;
+  const sy = ay < by ? 1 : -1;
+  let err = dx + dy;
+  for (;;) {
+    dot(ax, ay, c);
+    if (ax === bx && ay === by) break;
+    const e2 = 2 * err;
+    if (e2 >= dy) {
+      err += dy;
+      ax += sx;
+    }
+    if (e2 <= dx) {
+      err += dx;
+      ay += sy;
+    }
+  }
+}
+
+function disc(cx, cy, r, c) {
+  const rr = Math.round(r);
+  for (let dy = -rr; dy <= rr; dy++) {
+    const half = Math.floor(Math.sqrt(rr * rr - dy * dy));
+    for (let dx = -half; dx <= half; dx++) dot(cx + dx, cy + dy, c);
+  }
+}
+
+function tri(x0, y0, x1, y1, x2, y2, c) {
+  const minY = Math.max(0, Math.ceil(Math.min(y0, y1, y2)));
+  const maxY = Math.min(H - 1, Math.floor(Math.max(y0, y1, y2)));
+  for (let y = minY; y <= maxY; y++) {
+    const xs = [];
+    const edges = [
+      [x0, y0, x1, y1],
+      [x1, y1, x2, y2],
+      [x2, y2, x0, y0],
+    ];
+    for (const [ax, ay, bx, by] of edges) {
+      if ((ay <= y && by > y) || (by <= y && ay > y)) {
+        xs.push(ax + ((y - ay) / (by - ay)) * (bx - ax));
+      }
+    }
+    if (xs.length >= 2) {
+      const lo = Math.max(0, Math.ceil(Math.min(...xs)));
+      const hi = Math.min(W - 1, Math.floor(Math.max(...xs)));
+      for (let x = lo; x <= hi; x++) dot(x, y, c);
+    }
+  }
+}
+
+function poly(points, c) {
+  // scanline fill, even-odd rule: correct for concave shapes too
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const [, y] of points) {
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  for (let y = Math.max(0, Math.ceil(minY)); y <= Math.min(H - 1, Math.floor(maxY)); y++) {
+    const xs = [];
+    for (let i = 0; i < points.length; i++) {
+      const [ax, ay] = points[i];
+      const [bx, by] = points[(i + 1) % points.length];
+      if ((ay <= y && by > y) || (by <= y && ay > y)) {
+        xs.push(ax + ((y - ay) / (by - ay)) * (bx - ax));
+      }
+    }
+    xs.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const lo = Math.max(0, Math.ceil(xs[k]));
+      const hi = Math.min(W - 1, Math.floor(xs[k + 1]));
+      for (let x = lo; x <= hi; x++) dot(x, y, c);
+    }
+  }
+}
+
+function star(cx, cy, rOut, rIn, c) {
+  const pts = [];
+  for (let i = 0; i < 10; i++) {
+    const r = i % 2 === 0 ? rOut : rIn;
+    const a = -Math.PI / 2 + (i * Math.PI) / 5;
+    pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+  }
+  poly(pts, c);
+}
+
+function frame(x, y, w, h, c, th = 1) {
+  hline(x, y, w, c, th);
+  hline(x, y + h - th, w, c, th);
+  vline(x, y, h, c, th);
+  vline(x + w - th, y, h, c, th);
+}
+
+// ---- 5x7 bitmap font (uppercase letters, digits, punctuation only) ----
+// Each glyph is 7 rows of 5 cells; '#' is ink, '.' is blank.
+const GLYPHS = {
+  A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+  B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+  C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+  D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+  E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+  F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+  G: ["01110", "10001", "10000", "10111", "10001", "10001", "01111"],
+  H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+  I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+  J: ["00111", "00010", "00010", "00010", "00010", "10010", "01100"],
+  K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+  L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+  M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+  N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+  O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+  P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+  Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+  S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+  T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+  U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+  V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+  W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+  X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+  Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+  Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+  "3": ["11111", "00010", "00100", "00010", "00001", "10001", "01110"],
+  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+  "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+  ",": ["00000", "00000", "00000", "00000", "01100", "00100", "01000"],
+  ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+  ";": ["00000", "01100", "01100", "00000", "01100", "00100", "01000"],
+  "-": ["00000", "00000", "00000", "01110", "00000", "00000", "00000"],
+  "\u2022": ["00000", "00100", "01110", "01110", "01110", "00100", "00000"],
+  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+  "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
+  "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+  "'": ["00100", "00100", "01000", "00000", "00000", "00000", "00000"],
+  "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+  ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+  "&": ["01100", "10010", "10100", "01000", "10101", "10010", "01101"],
+  "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
+  "?": ["01110", "10001", "00001", "00110", "00100", "00000", "00100"],
+  "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
+  $: ["00100", "01111", "10100", "01110", "00101", "11110", "00100"],
 };
-function textWidth(s: string, scale: number): number {
+const MISSING = ["01110", "10001", "00001", "00110", "00100", "00000", "00100"];
+
+function glyphFor(ch) {
+  return GLYPHS[ch] || MISSING;
+}
+
+function textWidth(s, scale) {
   return s.length * 6 * scale - scale;
 }
-function drawText(cv: Canvas, s: string, x: number, y: number, scale: number, c: RGB): void {
-  // Pixel text needs integer coordinates: a fractional x silently draws nothing
-  // (Buffer indices must be integers), which blanked the numbers strip.
-  x = Math.round(x);
-  y = Math.round(y);
+
+function drawText(x, y, s, scale, c) {
   let cx = x;
   for (const ch of s) {
-    const g = FONT[ch] ?? FONT['?'];
-    for (let row = 0; row < 7; row++) {
+    const g = glyphFor(ch);
+    for (let r = 0; r < 7; r++) {
       for (let col = 0; col < 5; col++) {
-        if (g[row] & (1 << (4 - col))) {
-          cv.rect(cx + col * scale, y + row * scale, scale, scale, c);
-        }
+        if (g[r][col] === "1") box(cx + col * scale, y + r * scale, scale, scale, c);
       }
     }
     cx += 6 * scale;
   }
 }
-function drawTextC(cv: Canvas, s: string, cx: number, y: number, scale: number, c: RGB): void {
-  drawText(cv, s, cx - Math.floor(textWidth(s, scale) / 2), y, scale, c);
+
+function drawTextC(cx, y, s, scale, c) {
+  drawText(cx - Math.floor(textWidth(s, scale) / 2), y, s, scale, c);
 }
-// Greedy word wrap; returns at most maxLines lines.
-function wrap(s: string, maxChars: number, maxLines: number): string[] {
-  const words = s.split(' ');
-  const lines: string[] = [];
-  let cur = '';
+
+// Greedy word wrap: returns lines that fit maxW pixels at the given scale.
+function wrapText(s, maxW, scale) {
+  const words = s.split(" ");
+  const lines = [];
+  let cur = "";
   for (const w of words) {
-    if (cur === '') cur = w;
-    else if (cur.length + 1 + w.length <= maxChars) cur += ' ' + w;
-    else {
+    const trial = cur ? cur + " " + w : w;
+    if (textWidth(trial, scale) <= maxW || !cur) {
+      cur = trial;
+    } else {
       lines.push(cur);
       cur = w;
-      if (lines.length === maxLines) return lines;
     }
   }
-  if (cur !== '' && lines.length < maxLines) lines.push(cur);
+  if (cur) lines.push(cur);
   return lines;
 }
 
-// ---------------------------------------------------------------- the news
-// 50 stories first reported on Thursday 26 November 2026, each with place,
-// source and region. Headlines are kept short so they fit two lines in the
-// story columns. Claims are labelled CLAIM in the meta line.
-type Story = {
-  h: string; place: string; src: string; region: string;
-  lat: number; lon: number; icon: string; claim: boolean;
+// ---- pictograms: each drawn in an 18x18 box from primitives ----
+function drawIcon(kind, x, y, c) {
+  const s = 18;
+  switch (kind) {
+    case "tanker": // hull + deck + funnel
+      box(x + 1, y + 11, 16, 4, c);
+      tri(x + 1, y + 11, x + 17, y + 11, x + 14, y + 15, c);
+      box(x + 3, y + 7, 10, 4, c);
+      box(x + 12, y + 3, 3, 4, c);
+      break;
+    case "flame":
+      tri(x + 9, y + 1, x + 3, y + 13, x + 15, y + 13, c);
+      tri(x + 9, y + 7, x + 6, y + 14, x + 12, y + 14, GOLD);
+      break;
+    case "gavel":
+      seg(x + 3, y + 14, x + 14, y + 3, c);
+      box(x + 11, y + 1, 6, 4, c);
+      box(x + 2, y + 13, 6, 2, c);
+      break;
+    case "flag":
+      vline(x + 3, y + 2, 14, c, 2);
+      tri(x + 5, y + 2, x + 16, y + 5, x + 5, y + 8, c);
+      break;
+    case "chart":
+      hline(x + 2, y + 15, 14, c, 1);
+      vline(x + 2, y + 3, 13, c, 1);
+      box(x + 5, y + 10, 3, 5, c);
+      box(x + 9, y + 7, 3, 8, c);
+      box(x + 13, y + 4, 3, 11, c);
+      break;
+    case "coin":
+      disc(x + 9, y + 9, 7, c);
+      disc(x + 9, y + 9, 4, PAPER);
+      disc(x + 9, y + 9, 2, c);
+      break;
+    case "ballot":
+      frame(x + 2, y + 2, 12, 12, c, 1);
+      seg(x + 4, y + 9, x + 7, y + 12, c);
+      seg(x + 7, y + 12, x + 13, y + 4, c);
+      break;
+    case "plane":
+      tri(x + 2, y + 9, x + 16, y + 9, x + 9, y + 5, c);
+      seg(x + 4, y + 9, x + 2, y + 13, c);
+      seg(x + 13, y + 9, x + 15, y + 13, c);
+      seg(x + 9, y + 9, x + 9, y + 14, c);
+      break;
+    case "rocket":
+      tri(x + 9, y + 1, x + 5, y + 9, x + 13, y + 9, c);
+      box(x + 6, y + 9, 6, 5, c);
+      tri(x + 9, y + 17, x + 6, y + 13, x + 12, y + 13, GOLD);
+      break;
+    case "pick":
+      seg(x + 5, y + 16, x + 12, y + 3, c);
+      seg(x + 3, y + 4, x + 15, y + 4, c);
+      seg(x + 3, y + 4, x + 5, y + 8, c);
+      seg(x + 15, y + 4, x + 13, y + 8, c);
+      break;
+    case "trophy":
+      box(x + 5, y + 2, 8, 6, c);
+      seg(x + 5, y + 3, x + 2, y + 6, c);
+      seg(x + 13, y + 3, x + 16, y + 6, c);
+      box(x + 8, y + 8, 2, 4, c);
+      box(x + 5, y + 12, 8, 2, c);
+      break;
+    case "ship":
+      vline(x + 9, y + 2, 9, c, 1);
+      tri(x + 10, y + 2, x + 10, y + 9, x + 16, y + 9, c);
+      tri(x + 2, y + 11, x + 16, y + 11, x + 13, y + 15, c);
+      break;
+    case "cloud":
+      disc(x + 6, y + 10, 4, c);
+      disc(x + 11, y + 9, 5, c);
+      disc(x + 14, y + 11, 3, c);
+      box(x + 3, y + 10, 12, 4, c);
+      break;
+    case "shield":
+      poly(
+        [
+          [x + 9, y + 1],
+          [x + 16, y + 4],
+          [x + 16, y + 10],
+          [x + 9, y + 17],
+          [x + 2, y + 10],
+          [x + 2, y + 4],
+        ],
+        c
+      );
+      break;
+    default:
+      disc(x + 9, y + 9, 5, c);
+  }
+}
+
+// ---- story data: 50 stories in importance order ----
+// [headline, place, source, region, lat, lon, icon or "", claim?]
+const STORIES = [
+  ["OIL UP ON IRAN MINE CLAIMS", "STRAIT OF HORMUZ", "REUTERS", "MIDDLE EAST", 26.5, 56.3, "tanker", true],
+  ["COALITION HITS 7 PROVINCES", "HODEIDAH, YEMEN", "AL JAZEERA", "MIDDLE EAST", 14.8, 42.95, "", false],
+  ["WAR FEARS GROW OVER IRAN", "TEHRAN", "AP", "MIDDLE EAST", 35.7, 51.4, "", false],
+  ["ISRAEL KILLS HAMAS CHIEF", "GAZA CITY", "BBC", "MIDDLE EAST", 31.5, 34.45, "shield", false],
+  ["NETANYAHU TRIAL MAY END", "JERUSALEM", "BBC", "MIDDLE EAST", 31.77, 35.21, "gavel", false],
+  ["IRAQ COURT: OIL UNDER BAGHDAD", "BAGHDAD", "AL JAZEERA", "MIDDLE EAST", 33.3, 44.4, "", false],
+  ["ISIL BOMBER KILLS TWO IN SYRIA", "HASAKEH, SYRIA", "AL JAZEERA", "MIDDLE EAST", 36.5, 40.75, "", false],
+  ["TURKEY PROBES EX-BANK CHIEF", "ANKARA", "REUTERS", "MIDDLE EAST", 39.9, 32.85, "", false],
+  ["SAUDIS: WE CAN FUND LONG WAR", "RIYADH", "AFP", "MIDDLE EAST", 24.7, 46.7, "", false],
+  ["EU SPLIT OVER EUR 45BN LOAN", "BRUSSELS", "REUTERS", "EUROPE", 50.85, 4.35, "", false],
+  ["EU BUDGET: EUR 2TN ON TABLE", "BRUSSELS", "BBC", "EUROPE", 50.85, 4.35, "coin", false],
+  ["POLAND: NATO DOWN MISSILES", "WARSAW", "GUARDIAN", "EUROPE", 52.2, 21.0, "flag", false],
+  ["KYIV WAITS ON US FOR TALKS", "KYIV", "AL JAZEERA", "EUROPE", 50.45, 30.52, "", false],
+  ["JOHNSON: SEND TROOPS TO UKRAINE", "LONDON", "BBC", "EUROPE", 51.5, -0.12, "", false],
+  ["SPAIN: PP LEADS BEFORE VOTE", "MADRID", "BBC", "EUROPE", 40.4, -3.7, "ballot", false],
+  ["SPAIN PROBES TIKTOK ABUSE", "MADRID", "AP", "EUROPE", 40.4, -3.7, "", false],
+  ["GREEK WORKERS STRIKE 24 HOURS", "ATHENS", "EURONEWS", "EUROPE", 37.98, 23.72, "flag", false],
+  ["POPE: ACT ON CLIMATE NOW", "VATICAN", "AP", "EUROPE", 41.9, 12.45, "", false],
+  ["LIVERPOOL BEAT BRUGGE 3-0", "BRUGES", "BBC", "EUROPE", 51.2, 3.22, "trophy", false],
+  ["US TARIFFS: CHINA 20%, INDIA 25%", "WASHINGTON", "REUTERS", "NORTH AMERICA", 38.9, -77.0, "chart", false],
+  ["NASDAQ NEARS BEAR MARKET", "NEW YORK", "CNBC", "NORTH AMERICA", 40.7, -74.0, "chart", false],
+  ["HUANG BACK AT NVIDIA", "SANTA CLARA", "REUTERS", "NORTH AMERICA", 37.35, -121.95, "", false],
+  ["HUAWEI GUILTY ON 10 COUNTS", "NEW YORK", "AP", "NORTH AMERICA", 40.7, -74.0, "gavel", false],
+  ["FCC OKS 1M SPACEX SATELLITES", "WASHINGTON", "BBC", "NORTH AMERICA", 38.9, -77.0, "rocket", false],
+  ["MACY PARADE DELAYED BY STORM", "NEW YORK", "BBC", "NORTH AMERICA", 40.7, -74.0, "", false],
+  ["KING TIDES FLOOD CALIFORNIA", "PACIFICA", "GUARDIAN", "NORTH AMERICA", 37.6, -122.5, "cloud", false],
+  ["FEDEX JET OVERSHOOTS MIAMI", "MIAMI", "AP", "NORTH AMERICA", 25.8, -80.2, "plane", false],
+  ["US CHIP CURBS HIT CHINA AI", "BEIJING", "REUTERS", "ASIA-PACIFIC", 39.9, 116.4, "", false],
+  ["MINIMAX DATA ACCESSED", "BEIJING", "REUTERS", "ASIA-PACIFIC", 39.9, 116.4, "", false],
+  ["MUMBAI MARKS 18 YEARS SINCE 26/11", "MUMBAI", "BBC", "ASIA-PACIFIC", 19.07, 72.87, "", false],
+  ["TEAR GAS AT DHAKA PROTESTS", "DHAKA", "REUTERS", "ASIA-PACIFIC", 23.8, 90.4, "flame", false],
+  ["13 DEAD IN JAVA MINE FLOOD", "WEST JAVA", "REUTERS", "ASIA-PACIFIC", -6.9, 107.6, "pick", false],
+  ["INDONESIA NICKEL LAUNDERING CASE", "JAKARTA", "REUTERS", "ASIA-PACIFIC", -6.2, 106.8, "", false],
+  ["N KOREA VOWS MORE NUKES", "PYONGYANG", "AL JAZEERA", "ASIA-PACIFIC", 39.0, 125.75, "", false],
+  ["N KOREA EXPELS SWISS DIPLOMAT", "PYONGYANG", "AP", "ASIA-PACIFIC", 39.0, 125.75, "", false],
+  ["KOREA RAISES RATE TO 3.25%", "SEOUL", "YONHAP", "ASIA-PACIFIC", 37.57, 126.98, "coin", false],
+  ["CAIRO FUEL FIRE KILLS 31", "CAIRO", "BBC", "AFRICA", 30.0, 31.2, "flame", false],
+  ["EBOLA CASES PASS 12,000 IN CONGO", "ITURI, DR CONGO", "REUTERS", "AFRICA", 1.7, 29.7, "", false],
+  ["SUDAN DRONES KILL 15 IN BLUE NILE", "DAMAZIN, SUDAN", "AP", "AFRICA", 11.8, 34.4, "", false],
+  ["SUDAN REJECTS ETHIOPIA TALKS", "KHARTOUM", "AP", "AFRICA", 15.6, 32.5, "", false],
+  ["COURT AXES RAMAPHOSA REPORT", "CAPE TOWN", "AFRICANEWS", "AFRICA", -33.9, 18.4, "", false],
+  ["SENEGAL GET AFCON TITLE BACK", "LAUSANNE", "NPR", "AFRICA", 46.5, 6.6, "trophy", false],
+  ["UK SENDS REFUGEES TO ESWATINI", "MBABANE", "BBC", "AFRICA", -26.3, 31.1, "", false],
+  ["76 FREED IN CARTAGENA SIEGE", "CARTAGENA", "BBC", "LATIN AMERICA", 10.4, -75.5, "shield", false],
+  ["BRAZIL PULLS ENVOY FROM ARGENTINA", "BUENOS AIRES", "MERCOPRESS", "LATIN AMERICA", -34.6, -58.4, "", false],
+  ["BARRETO WINS MISS UNIVERSE", "SAN JUAN", "EURONEWS", "LATIN AMERICA", 18.47, -66.1, "trophy", false],
+  ["COSTA RICA SEEKS DRUG LORD WIFE", "SAN JOSE", "AP", "LATIN AMERICA", 9.93, -84.08, "", false],
+  ["HERA SNAPS DIMORPHOS CRATER", "DEEP SPACE", "ESA", "GLOBAL", 49.9, 8.65, "rocket", false],
+  ["PIG KIDNEY: ONE YEAR OFF DIALYSIS", "BOSTON", "CBC", "GLOBAL", 42.36, -71.06, "", false],
+  ["RED SEA LAKES FOUND MILE DEEP", "RED SEA", "SCIENCE DAILY", "GLOBAL", 20.0, 38.0, "", false],
+];
+
+const REGION_TAG = {
+  "MIDDLE EAST": "ME",
+  EUROPE: "EU",
+  "NORTH AMERICA": "N AM",
+  "ASIA-PACIFIC": "ASIA",
+  AFRICA: "AFR",
+  "LATIN AMERICA": "LATAM",
+  GLOBAL: "GLOB",
 };
-const STORIES: Story[] = [
-  // MIDDLE EAST
-  { h: 'OIL UP ON IRAN MINE CLAIMS', place: 'STRAIT OF HORMUZ', src: 'REUTERS', region: 'MIDDLE EAST', lat: 26.5, lon: 56.3, icon: 'tanker', claim: true },
-  { h: 'COALITION HITS 7 PROVINCES', place: 'HODEIDAH, YEMEN', src: 'AL JAZEERA', region: 'MIDDLE EAST', lat: 14.8, lon: 42.95, icon: '', claim: false },
-  { h: 'WAR FEARS GROW OVER IRAN', place: 'TEHRAN', src: 'AP', region: 'MIDDLE EAST', lat: 35.7, lon: 51.4, icon: '', claim: false },
-  { h: 'ISRAEL KILLS HAMAS CHIEF', place: 'GAZA CITY', src: 'BBC', region: 'MIDDLE EAST', lat: 31.5, lon: 34.45, icon: 'shield', claim: false },
-  { h: 'NETANYAHU TRIAL MAY END', place: 'JERUSALEM', src: 'BBC', region: 'MIDDLE EAST', lat: 31.77, lon: 35.21, icon: 'gavel', claim: false },
-  { h: 'IRAQ COURT: OIL UNDER BAGHDAD', place: 'BAGHDAD', src: 'AL JAZEERA', region: 'MIDDLE EAST', lat: 33.3, lon: 44.4, icon: '', claim: false },
-  { h: 'ISIL BOMBER KILLS TWO IN SYRIA', place: 'HASAKEH, SYRIA', src: 'AL JAZEERA', region: 'MIDDLE EAST', lat: 36.5, lon: 40.75, icon: '', claim: false },
-  { h: 'TURKEY PROBES EX-BANK CHIEF', place: 'ANKARA', src: 'REUTERS', region: 'MIDDLE EAST', lat: 39.9, lon: 32.85, icon: '', claim: false },
-  { h: 'SAUDIS: WE CAN FUND LONG WAR', place: 'RIYADH', src: 'AFP', region: 'MIDDLE EAST', lat: 24.7, lon: 46.7, icon: '', claim: false },
-  // EUROPE
-  { h: 'EU SPLIT OVER EUR 45BN LOAN', place: 'BRUSSELS', src: 'REUTERS', region: 'EUROPE', lat: 50.85, lon: 4.35, icon: '', claim: false },
-  { h: 'EU BUDGET: EUR 2TN ON TABLE', place: 'BRUSSELS', src: 'BBC', region: 'EUROPE', lat: 50.85, lon: 4.35, icon: 'coin', claim: false },
-  { h: 'POLAND: NATO DOWN MISSILES', place: 'WARSAW', src: 'GUARDIAN', region: 'EUROPE', lat: 52.2, lon: 21.0, icon: 'flag', claim: false },
-  { h: 'KYIV WAITS ON US FOR TALKS', place: 'KYIV', src: 'AL JAZEERA', region: 'EUROPE', lat: 50.45, lon: 30.52, icon: '', claim: false },
-  { h: 'JOHNSON: SEND TROOPS TO UKRAINE', place: 'LONDON', src: 'BBC', region: 'EUROPE', lat: 51.5, lon: -0.12, icon: '', claim: false },
-  { h: 'SPAIN: PP LEADS BEFORE VOTE', place: 'MADRID', src: 'BBC', region: 'EUROPE', lat: 40.4, lon: -3.7, icon: 'ballot', claim: false },
-  { h: 'SPAIN PROBES TIKTOK ABUSE', place: 'MADRID', src: 'AP', region: 'EUROPE', lat: 40.4, lon: -3.7, icon: '', claim: false },
-  { h: 'GREEK WORKERS STRIKE 24 HOURS', place: 'ATHENS', src: 'EURONEWS', region: 'EUROPE', lat: 37.98, lon: 23.72, icon: 'flag', claim: false },
-  { h: 'POPE: ACT ON CLIMATE NOW', place: 'VATICAN', src: 'AP', region: 'EUROPE', lat: 41.9, lon: 12.45, icon: '', claim: false },
-  { h: 'LIVERPOOL BEAT BRUGGE 3-0', place: 'BRUGES', src: 'BBC', region: 'EUROPE', lat: 51.2, lon: 3.22, icon: 'trophy', claim: false },
-  // NORTH AMERICA
-  { h: 'US TARIFFS: CHINA 20%, INDIA 25%', place: 'WASHINGTON', src: 'REUTERS', region: 'NORTH AMERICA', lat: 38.9, lon: -77.0, icon: 'chart', claim: false },
-  { h: 'NASDAQ NEARS BEAR MARKET', place: 'NEW YORK', src: 'CNBC', region: 'NORTH AMERICA', lat: 40.7, lon: -74.0, icon: 'chart', claim: false },
-  { h: 'HUANG BACK AT NVIDIA', place: 'SANTA CLARA', src: 'REUTERS', region: 'NORTH AMERICA', lat: 37.35, lon: -121.95, icon: '', claim: false },
-  { h: 'HUAWEI GUILTY ON 10 COUNTS', place: 'NEW YORK', src: 'AP', region: 'NORTH AMERICA', lat: 40.7, lon: -74.0, icon: 'gavel', claim: false },
-  { h: 'FCC OKS 1M SPACEX SATELLITES', place: 'WASHINGTON', src: 'BBC', region: 'NORTH AMERICA', lat: 38.9, lon: -77.0, icon: 'rocket', claim: false },
-  { h: 'MACY PARADE DELAYED BY STORM', place: 'NEW YORK', src: 'BBC', region: 'NORTH AMERICA', lat: 40.7, lon: -74.0, icon: '', claim: false },
-  { h: 'KING TIDES FLOOD CALIFORNIA', place: 'PACIFICA', src: 'GUARDIAN', region: 'NORTH AMERICA', lat: 37.6, lon: -122.5, icon: 'cloud', claim: false },
-  { h: 'FEDEX JET OVERSHOOTS MIAMI', place: 'MIAMI', src: 'AP', region: 'NORTH AMERICA', lat: 25.8, lon: -80.2, icon: 'plane', claim: false },
-  // ASIA-PACIFIC
-  { h: 'US CHIP CURBS HIT CHINA AI', place: 'BEIJING', src: 'REUTERS', region: 'ASIA-PACIFIC', lat: 39.9, lon: 116.4, icon: '', claim: false },
-  { h: 'MINIMAX DATA ACCESSED', place: 'BEIJING', src: 'REUTERS', region: 'ASIA-PACIFIC', lat: 39.9, lon: 116.4, icon: '', claim: false },
-  { h: 'MUMBAI MARKS 18 YEARS SINCE 26/11', place: 'MUMBAI', src: 'BBC', region: 'ASIA-PACIFIC', lat: 19.07, lon: 72.87, icon: '', claim: false },
-  { h: 'TEAR GAS AT DHAKA PROTESTS', place: 'DHAKA', src: 'REUTERS', region: 'ASIA-PACIFIC', lat: 23.8, lon: 90.4, icon: 'flame', claim: false },
-  { h: '13 DEAD IN JAVA MINE FLOOD', place: 'WEST JAVA', src: 'REUTERS', region: 'ASIA-PACIFIC', lat: -6.9, lon: 107.6, icon: 'pick', claim: false },
-  { h: 'INDONESIA NICKEL LAUNDERING CASE', place: 'JAKARTA', src: 'REUTERS', region: 'ASIA-PACIFIC', lat: -6.2, lon: 106.8, icon: '', claim: false },
-  { h: 'N KOREA VOWS MORE NUKES', place: 'PYONGYANG', src: 'AL JAZEERA', region: 'ASIA-PACIFIC', lat: 39.0, lon: 125.75, icon: '', claim: false },
-  { h: 'N KOREA EXPELS SWISS DIPLOMAT', place: 'PYONGYANG', src: 'AP', region: 'ASIA-PACIFIC', lat: 39.0, lon: 125.75, icon: '', claim: false },
-  { h: 'KOREA RAISES RATE TO 3.25%', place: 'SEOUL', src: 'YONHAP', region: 'ASIA-PACIFIC', lat: 37.57, lon: 126.98, icon: 'coin', claim: false },
-  // AFRICA
-  { h: 'CAIRO FUEL FIRE KILLS 31', place: 'CAIRO', src: 'BBC', region: 'AFRICA', lat: 30.0, lon: 31.2, icon: 'flame', claim: false },
-  { h: 'EBOLA CASES PASS 12,000 IN CONGO', place: 'ITURI, DR CONGO', src: 'REUTERS', region: 'AFRICA', lat: 1.7, lon: 29.7, icon: '', claim: false },
-  { h: 'SUDAN DRONES KILL 15 IN BLUE NILE', place: 'DAMAZIN, SUDAN', src: 'AP', region: 'AFRICA', lat: 11.8, lon: 34.4, icon: '', claim: false },
-  { h: 'SUDAN REJECTS ETHIOPIA TALKS', place: 'KHARTOUM', src: 'AP', region: 'AFRICA', lat: 15.6, lon: 32.5, icon: '', claim: false },
-  { h: 'COURT AXES RAMAPHOSA REPORT', place: 'CAPE TOWN', src: 'AFRICANEWS', region: 'AFRICA', lat: -33.9, lon: 18.4, icon: '', claim: false },
-  { h: 'SENEGAL GET AFCON TITLE BACK', place: 'LAUSANNE', src: 'NPR', region: 'AFRICA', lat: 46.5, lon: 6.6, icon: 'trophy', claim: false },
-  { h: 'UK SENDS REFUGEES TO ESWATINI', place: 'MBABANE', src: 'BBC', region: 'AFRICA', lat: -26.3, lon: 31.1, icon: '', claim: false },
-  // LATIN AMERICA
-  { h: '76 FREED IN CARTAGENA SIEGE', place: 'CARTAGENA', src: 'BBC', region: 'LATIN AMERICA', lat: 10.4, lon: -75.5, icon: 'shield', claim: false },
-  { h: 'BRAZIL PULLS ENVOY FROM ARGENTINA', place: 'BUENOS AIRES', src: 'MERCOPRESS', region: 'LATIN AMERICA', lat: -34.6, lon: -58.4, icon: '', claim: false },
-  { h: 'BARRETO WINS MISS UNIVERSE', place: 'SAN JUAN', src: 'EURONEWS', region: 'LATIN AMERICA', lat: 18.47, lon: -66.1, icon: 'trophy', claim: false },
-  { h: 'COSTA RICA SEEKS DRUG LORD WIFE', place: 'SAN JOSE', src: 'AP', region: 'LATIN AMERICA', lat: 9.93, lon: -84.08, icon: '', claim: false },
-  // GLOBAL
-  { h: 'HERA SNAPS DIMORPHOS CRATER', place: 'DEEP SPACE', src: 'ESA', region: 'GLOBAL', lat: 49.9, lon: 8.65, icon: 'rocket', claim: false },
-  { h: 'PIG KIDNEY: ONE YEAR OFF DIALYSIS', place: 'BOSTON', src: 'CBC', region: 'GLOBAL', lat: 42.36, lon: -71.06, icon: '', claim: false },
-  { h: 'RED SEA LAKES FOUND MILE DEEP', place: 'RED SEA', src: 'SCIENCE DAILY', region: 'GLOBAL', lat: 20.0, lon: 38.0, icon: '', claim: false },
+
+// ---- by the numbers: [figure, label line 1, label line 2] ----
+const NUMBERS = [
+  ["25%", "INDIA TARIFF", "RATE"],
+  ["31", "KILLED, CAIRO", "FUEL FIRE"],
+  ["12,021", "EBOLA CASES", "IN CONGO"],
+  ["3.25%", "BANK OF KOREA", "RATE"],
+  ["+26%", "UK ENERGY BILLS", "IN JAN"],
+  ["76", "HOSTAGES FREED,", "CARTAGENA"],
+  ["1M", "SPACEX SATELLITES", "OKD"],
+  ["15", "KILLED, SUDAN", "DRONE STRIKES"],
 ];
 
-// By the numbers: 8 figures from the day.
-const NUMBERS: Array<[string, string]> = [
-  ['25%', 'INDIA TARIFF RATE'],
-  ['31', 'KILLED, CAIRO FUEL FIRE'],
-  ['12,021', 'EBOLA CASES IN CONGO'],
-  ['3.25%', 'BANK OF KOREA RATE'],
-  ['+26%', 'UK ENERGY BILLS IN JAN'],
-  ['76', 'HOSTAGES FREED, CARTAGENA'],
-  ['1M', 'SPACEX SATELLITES OKD'],
-  ['15', 'KILLED, SUDAN DRONE STRIKES'],
+// ---- timeline: [UTC time, label] ----
+const MOMENTS = [
+  ["01:37", "OIL UP ON IRAN CLAIMS"],
+  ["02:05", "KOREA RATE 3.25%"],
+  ["03:12", "HUAWEI GUILTY VERDICT"],
+  ["04:48", "EU SPLIT OVER 45BN LOAN"],
+  ["05:29", "EBOLA CASES PASS 12,000"],
+  ["06:15", "JAVA MINE RESCUE RESUMES"],
+  ["07:00", "TURKEY PROBES EX-BANK CHIEF"],
+  ["07:45", "FCC OKS 1M SATELLITES"],
+  ["08:02", "CARTAGENA HOSTAGES FREED"],
+  ["08:11", "TARIFFS: CHINA 20%, INDIA 25%"],
 ];
 
-// The day in UTC: 10 moments, first reported at these times.
-const TIMELINE: Array<[string, string]> = [
-  ['01:37', 'OIL UP ON IRAN CLAIMS'],
-  ['02:05', 'KOREA RATE 3.25%'],
-  ['03:12', 'HUAWEI GUILTY VERDICT'],
-  ['04:48', 'EU SPLIT OVER 45BN LOAN'],
-  ['05:29', 'EBOLA CASES PASS 12,000'],
-  ['06:15', 'JAVA MINE RESCUE RESUMES'],
-  ['07:00', 'TURKEY PROBES EX-BANK CHIEF'],
-  ['07:45', 'FCC OKS 1M SATELLITES'],
-  ['08:02', 'CARTAGENA HOSTAGES FREED'],
-  ['08:11', 'TARIFFS: CHINA 20%, INDIA 25%'],
+// ---- world map: simplified continents, equirectangular ----
+// Each continent is a list of [lon, lat] corners, drawn in my own rough outline.
+const CONTINENTS = [
+  [ // North America
+    [-168, 66], [-140, 70], [-125, 72], [-110, 73], [-95, 80], [-85, 70], [-80, 73],
+    [-70, 62], [-60, 55], [-55, 47], [-65, 44], [-75, 35], [-80, 26], [-90, 21],
+    [-97, 16], [-105, 20], [-115, 28], [-125, 40], [-125, 49], [-140, 60], [-155, 58],
+  ],
+  [ // Greenland
+    [-55, 60], [-40, 60], [-30, 68], [-20, 70], [-30, 76], [-55, 76], [-60, 70],
+  ],
+  [ // South America
+    [-80, 10], [-75, 5], [-80, -5], [-80, -15], [-70, -20], [-70, -30], [-65, -40],
+    [-70, -50], [-65, -55], [-55, -35], [-40, -25], [-35, -8], [-45, -3], [-55, 5], [-65, 10],
+  ],
+  [ // Africa
+    [-17, 15], [-10, 30], [0, 35], [10, 37], [20, 32], [30, 31], [35, 28], [43, 12],
+    [51, 11], [48, 0], [40, -10], [35, -20], [32, -28], [20, -35], [12, -18], [9, -1], [9, 4], [-8, 5],
+  ],
+  [ // Europe
+    [-10, 36], [-9, 43], [-2, 48], [0, 50], [5, 53], [8, 57], [10, 59], [18, 56],
+    [21, 55], [24, 58], [28, 60], [30, 62], [28, 66], [20, 70], [15, 69], [10, 64],
+    [5, 60], [-2, 57], [-5, 50], [-10, 44],
+  ],
+  [ // Asia
+    [30, 62], [40, 68], [55, 70], [70, 72], [90, 75], [110, 76], [130, 72], [150, 70],
+    [170, 66], [178, 65], [170, 60], [160, 55], [158, 50], [150, 45], [140, 40], [135, 35],
+    [130, 33], [127, 38], [122, 31], [120, 25], [110, 20], [105, 10], [100, 8], [95, 15],
+    [90, 22], [85, 20], [80, 10], [75, 8], [70, 20], [60, 25], [55, 26], [50, 29],
+    [48, 30], [40, 36], [35, 36], [30, 42],
+  ],
+  [ // Australia
+    [113, -22], [114, -30], [120, -34], [130, -32], [140, -38], [150, -37], [153, -27],
+    [146, -19], [142, -11], [136, -12], [132, -11], [126, -14], [120, -20],
+  ],
 ];
 
-// ---------------------------------------------------------------- world map
-// Simplified continent outlines as [lon, lat] pairs (equirectangular).
-const CONTINENTS: Array<Array<[number, number]>> = [
-  // North America
-  [[-168, 66], [-140, 70], [-120, 72], [-95, 80], [-75, 72], [-60, 60], [-55, 47], [-70, 42], [-75, 35], [-80, 26], [-85, 20], [-90, 15], [-97, 16], [-105, 20], [-115, 30], [-125, 40], [-125, 50], [-140, 60], [-155, 58], [-165, 60]],
-  // South America
-  [[-80, 10], [-70, 11], [-60, 8], [-50, 0], [-35, -8], [-40, -20], [-48, -28], [-58, -35], [-65, -45], [-70, -55], [-73, -40], [-72, -20], [-78, -5], [-80, 5]],
-  // Africa
-  [[-17, 15], [-10, 30], [0, 35], [10, 37], [20, 32], [32, 31], [35, 28], [40, 15], [48, 11], [51, 12], [43, 0], [40, -10], [35, -20], [32, -29], [25, -34], [18, -35], [12, -18], [9, 4], [-8, 5], [-13, 8]],
-  // Europe
-  [[-10, 36], [-9, 43], [-2, 48], [0, 50], [5, 53], [8, 57], [10, 59], [18, 56], [21, 55], [24, 58], [28, 60], [30, 62], [28, 70], [20, 70], [12, 68], [5, 60], [-5, 58], [-10, 52], [-10, 43], [-6, 36]],
-  // Asia
-  [[30, 62], [40, 68], [60, 69], [75, 73], [90, 75], [110, 76], [130, 72], [150, 70], [170, 66], [178, 65], [162, 60], [158, 52], [142, 50], [140, 40], [130, 35], [127, 35], [122, 30], [120, 25], [110, 20], [108, 12], [105, 8], [100, 8], [97, 15], [92, 21], [88, 22], [80, 15], [77, 8], [72, 20], [66, 25], [60, 25], [57, 27], [52, 28], [48, 30], [44, 29], [40, 32], [36, 36], [33, 36], [30, 36], [28, 42], [30, 50], [32, 55]],
-  // Australia
-  [[113, -22], [114, -30], [115, -35], [120, -34], [129, -32], [132, -32], [135, -35], [140, -38], [145, -38], [150, -37], [153, -32], [153, -27], [150, -23], [146, -19], [142, -15], [142, -11], [136, -12], [135, -15], [132, -12], [130, -13], [126, -14], [122, -17], [118, -20]],
-];
+const MAP = { x: 30, y: 158, w: 964, h: 110, latTop: 85, latBot: -60 };
 
-// ---------------------------------------------------------------- pictograms
-// 22 small drawn pictures, one beside each featured story. All drawn from
-// rectangles, lines, circles and triangles — no images, no text.
-function drawIcon(cv: Canvas, kind: string, x: number, y: number, s: number, c: RGB): void {
-  const u = s / 16; // unit
-  const X = (v: number) => Math.round(x + v * u);
-  const Y = (v: number) => Math.round(y + v * u);
-  if (kind === 'tanker') {
-    cv.rect(X(1), Y(9), Math.round(14 * u), Math.round(4 * u), c);
-    cv.rect(X(10), Y(5), Math.round(3 * u), Math.round(4 * u), c);
-    cv.line(X(1), Y(13), X(15), Y(13), BLUE);
-    cv.line(X(3), Y(14), X(13), Y(14), BLUE);
-  } else if (kind === 'flame') {
-    cv.tri(X(8), Y(1), X(4), Y(10), X(12), Y(10), c);
-    cv.tri(X(8), Y(6), X(5), Y(14), X(11), Y(14), c);
-    cv.rect(X(7), Y(13), Math.round(2 * u), Math.round(2 * u), c);
-  } else if (kind === 'gavel') {
-    cv.line(X(3), Y(13), X(13), Y(3), c);
-    cv.rect(X(2), Y(2), Math.round(5 * u), Math.round(3 * u), c);
-    cv.rect(X(10), Y(9), Math.round(4 * u), Math.round(2 * u), c);
-    cv.hline(X(1), X(15), Y(15), c);
-  } else if (kind === 'flag') {
-    cv.vline(X(4), Y(2), Y(14), c);
-    cv.tri(X(4), Y(2), X(14), Y(5), X(4), Y(8), c);
-    cv.hline(X(2), X(8), Y(15), c);
-  } else if (kind === 'chart') {
-    cv.hline(X(1), X(15), Y(14), c);
-    cv.vline(X(2), Y(2), Y(14), c);
-    cv.line(X(3), Y(11), X(7), Y(7), c);
-    cv.line(X(7), Y(7), X(10), Y(9), c);
-    cv.line(X(10), Y(9), X(14), Y(3), c);
-    cv.tri(X(14), Y(3), X(12), Y(3), X(14), Y(5), c);
-  } else if (kind === 'coin') {
-    cv.circle(X(8), Y(8), Math.round(6 * u), c);
-    cv.circle(X(8), Y(8), Math.round(3 * u), PAPER);
-    cv.rect(X(7), Y(5), Math.round(2 * u), Math.round(6 * u), c);
-  } else if (kind === 'ballot') {
-    cv.rect(X(2), Y(4), Math.round(12 * u), Math.round(10 * u), c);
-    cv.rect(X(6), Y(2), Math.round(4 * u), Math.round(2 * u), PAPER);
-    cv.line(X(5), Y(10), X(7), Y(12), LIGHT);
-    cv.line(X(7), Y(12), X(12), Y(6), LIGHT);
-  } else if (kind === 'plane') {
-    cv.tri(X(2), Y(8), X(14), Y(8), X(8), Y(5), c);
-    cv.tri(X(7), Y(8), X(11), Y(8), X(9), Y(12), c);
-    cv.rect(X(2), Y(7), Math.round(12 * u), Math.round(2 * u), c);
-  } else if (kind === 'rocket') {
-    cv.tri(X(8), Y(1), X(5), Y(7), X(11), Y(7), c);
-    cv.rect(X(5), Y(7), Math.round(6 * u), Math.round(5 * u), c);
-    cv.tri(X(5), Y(8), X(2), Y(12), X(5), Y(12), c);
-    cv.tri(X(11), Y(8), X(14), Y(12), X(11), Y(12), c);
-    cv.tri(X(8), Y(12), X(6), Y(15), X(10), Y(15), GOLD);
-  } else if (kind === 'pick') {
-    cv.line(X(4), Y(3), X(12), Y(3), c);
-    cv.line(X(8), Y(3), X(11), Y(13), c);
-    cv.tri(X(3), Y(3), X(13), Y(3), X(8), Y(1), c);
-  } else if (kind === 'trophy') {
-    cv.rect(X(6), Y(2), Math.round(4 * u), Math.round(6 * u), c);
-    cv.rect(X(4), Y(2), Math.round(2 * u), Math.round(3 * u), c);
-    cv.rect(X(10), Y(2), Math.round(2 * u), Math.round(3 * u), c);
-    cv.rect(X(7), Y(8), Math.round(2 * u), Math.round(4 * u), c);
-    cv.rect(X(4), Y(12), Math.round(8 * u), Math.round(2 * u), c);
-  } else if (kind === 'ship') {
-    cv.tri(X(8), Y(2), X(8), Y(9), X(12), Y(9), c);
-    cv.rect(X(3), Y(9), Math.round(10 * u), Math.round(3 * u), c);
-    cv.line(X(1), Y(13), X(15), Y(13), BLUE);
-  } else if (kind === 'cloud') {
-    cv.circle(X(6), Y(8), Math.round(4 * u), c);
-    cv.circle(X(10), Y(7), Math.round(4 * u), c);
-    cv.rect(X(3), Y(8), Math.round(10 * u), Math.round(4 * u), c);
-    cv.line(X(5), Y(13), X(4), Y(15), BLUE);
-    cv.line(X(8), Y(13), X(7), Y(15), BLUE);
-    cv.line(X(11), Y(13), X(10), Y(15), BLUE);
-  } else if (kind === 'shield') {
-    cv.tri(X(8), Y(2), X(3), Y(4), X(3), Y(9), c);
-    cv.tri(X(8), Y(2), X(13), Y(4), X(13), Y(9), c);
-    cv.tri(X(3), Y(9), X(13), Y(9), X(8), Y(14), c);
-    cv.line(X(6), Y(8), X(8), Y(10), LIGHT);
-    cv.line(X(8), Y(10), X(11), Y(6), LIGHT);
-  }
+function project(lon, lat) {
+  const x = MAP.x + ((lon + 180) / 360) * MAP.w;
+  const y = MAP.y + ((MAP.latTop - lat) / (MAP.latTop - MAP.latBot)) * MAP.h;
+  return [x, y];
 }
 
-// ---------------------------------------------------------------- layout
-const MARGIN = 14;
-const COL_X = [14, 266, 518, 770];
-const COL_W = 240;
-const STORY_PITCH = 45;
-const STORIES_TOP = 392;
-
-function regionTag(region: string): string {
-  if (region === 'MIDDLE EAST') return 'ME';
-  if (region === 'EUROPE') return 'EU';
-  if (region === 'NORTH AMERICA') return 'N AM';
-  if (region === 'ASIA-PACIFIC') return 'ASIA';
-  if (region === 'AFRICA') return 'AFR';
-  if (region === 'LATIN AMERICA') return 'LATAM';
-  return 'GLOB';
-}
-
-function drawHeader(cv: Canvas): void {
-  cv.hline(MARGIN, W - MARGIN, 12, INK);
-  drawTextC(cv, 'THE WORLD IN ONE DAY', W / 2, 18, 4, INK);
-  drawTextC(cv, 'THURSDAY 26 NOVEMBER 2026', W / 2, 50, 2, RED);
-  drawTextC(cv, '50 STORIES  •  7 REGIONS  •  22 DRAWN PICTURES  •  DATE-CHECKED', W / 2, 68, 1, INK);
-  cv.hline(MARGIN, W - MARGIN, 82, INK);
-}
-
-function drawMap(cv: Canvas): void {
-  drawText(cv, 'WHERE IT HAPPENED - EVERY STORY ON THE MAP', MARGIN, 90, 1, INK);
-  drawText(cv, 'GOLD STAR = FEATURED STORY', W - MARGIN - textWidth('GOLD STAR = FEATURED STORY', 1), 90, 1, GOLD);
-  const x0 = MARGIN;
-  const y0 = 102;
-  const x1 = W - MARGIN;
-  const y1 = 242;
-  cv.rect(x0, y0, x1 - x0, y1 - y0, LIGHT);
-  const px = (lon: number) => x0 + ((lon + 180) / 360) * (x1 - x0);
-  const py = (lat: number) => y0 + ((83 - lat) / 139) * (y1 - y0);
+function drawMap() {
+  box(MAP.x, MAP.y, MAP.w, MAP.h, WATER);
   for (const cont of CONTINENTS) {
-    cv.poly(cont.map(([lon, lat]): [number, number] => [Math.round(px(lon)), Math.round(py(lat))]), LAND);
+    const pts = cont.map(([lo, la]) => project(lo, la));
+    poly(pts, TAN);
+    for (let i = 0; i < pts.length; i++) {
+      const [ax, ay] = pts[i];
+      const [bx, by] = pts[(i + 1) % pts.length];
+      seg(ax, ay, bx, by, TANLINE);
+    }
   }
-  const labels: Array<[number, number, string]> = [
-    [-105, 50, 'NORTH AMERICA'], [-60, -12, 'SOUTH AMERICA'], [12, 60, 'EUROPE'],
-    [18, 8, 'AFRICA'], [48, 15, 'MIDDLE EAST'], [95, 48, 'ASIA'], [134, -25, 'AUSTRALIA'],
+  const labels = [
+    ["NORTH AMERICA", -100, 56],
+    ["SOUTH AMERICA", -60, -18],
+    ["EUROPE", 12, 55],
+    ["AFRICA", 18, 8],
+    ["ASIA", 95, 56],
+    ["OCEANIA", 135, -28],
   ];
-  for (const [lon, lat, s] of labels) drawText(cv, s, Math.round(px(lon)), Math.round(py(lat)), 1, GREY);
-  // Story dots, with a deterministic nudge when two land on each other.
-  const placed: Array<[number, number]> = [];
-  for (const st of STORIES) {
-    let dx = Math.round(px(st.lon));
-    let dy = Math.round(py(st.lat));
-    for (const [ox, oy] of placed) {
-      if (Math.abs(dx - ox) < 7 && Math.abs(dy - oy) < 7) { dx += 8; dy += 3; }
+  for (const [txt, lo, la] of labels) {
+    const [x, y] = project(lo, la);
+    drawTextC(x, y, txt, 1, INK);
+  }
+  // one dot per story; gold star when the story has a pictogram
+  const placed = [];
+  STORIES.forEach((s, idx) => {
+    let [x, y] = project(s[5], s[4]);
+    for (const [px2, py2] of placed) {
+      if (Math.abs(x - px2) < 8 && Math.abs(y - py2) < 8) {
+        x += ((idx * 7) % 13) - 6;
+        y += ((idx * 11) % 11) - 5;
+        break;
+      }
     }
-    placed.push([dx, dy]);
-    if (st.icon !== '') cv.star(dx, dy, 5, GOLD);
-    else cv.circle(dx, dy, 3, RED);
-  }
-  // Map border.
-  cv.hline(x0, x1, y0, INK);
-  cv.hline(x0, x1, y1, INK);
-  cv.vline(x0, y0, y1, INK);
-  cv.vline(x1, y0, y1, INK);
-}
-
-function drawNumbers(cv: Canvas): void {
-  drawText(cv, 'BY THE NUMBERS', MARGIN, 250, 1, INK);
-  const boxW = 123;
-  for (let i = 0; i < NUMBERS.length; i++) {
-    const bx = 16 + i * 124;
-    cv.rect(bx, 262, boxW, 42, LIGHT);
-    cv.hline(bx, bx + boxW, 262, GREY);
-    cv.hline(bx, bx + boxW, 304, GREY);
-    cv.vline(bx, 262, 304, GREY);
-    cv.vline(bx + boxW, 262, 304, GREY);
-    const [val, lab] = NUMBERS[i];
-    drawTextC(cv, val, bx + boxW / 2, 266, 2, RED);
-    const lines = wrap(lab, 20, 2);
-    lines.forEach((ln, k) => drawTextC(cv, ln, bx + boxW / 2, 282 + k * 8, 1, INK));
-  }
-}
-
-function drawTimeline(cv: Canvas): void {
-  drawText(cv, 'THE DAY IN UTC - FIRST REPORTED', MARGIN, 312, 1, INK);
-  const slot = (W - 2 * MARGIN) / TIMELINE.length;
-  cv.hline(MARGIN, W - MARGIN, 338, INK);
-  TIMELINE.forEach(([t, label], i) => {
-    const cx = MARGIN + (i + 0.5) * slot;
-    drawTextC(cv, t, cx, 324, 1, RED);
-    cv.vline(Math.round(cx), 334, 342, RED);
-    const lines = wrap(label, 15, 2);
-    lines.forEach((ln, k) => drawTextC(cv, ln, cx, 346 + k * 8, 1, INK));
+    placed.push([x, y]);
+    if (s[6]) star(x, y, 7, 3, GOLD);
+    else disc(x, y, 3, RED);
   });
 }
 
-function drawStories(cv: Canvas): void {
-  cv.hline(MARGIN, W - MARGIN, 368, INK);
-  drawText(cv, '50 STORIES - READ DOWN EACH COLUMN', MARGIN, 374, 1, INK);
-  drawText(cv, 'PLACE - SOURCE - REGION', W - MARGIN - textWidth('PLACE - SOURCE - REGION', 1), 374, 1, GREY);
-  // Columns of 13, 13, 13, 11 stories, in importance order.
-  const colOf = (i: number) => (i < 13 ? 0 : i < 26 ? 1 : i < 39 ? 2 : 3);
-  const rowOf = (i: number) => (i < 13 ? i : i < 26 ? i - 13 : i < 39 ? i - 26 : i - 39);
-  STORIES.forEach((st, i) => {
-    const col = colOf(i);
-    const row = rowOf(i);
-    const x = COL_X[col];
-    const y = STORIES_TOP + row * STORY_PITCH;
-    const hasIcon = st.icon !== '';
-    const tx = hasIcon ? x + 20 : x;
-    const maxChars = hasIcon ? 18 : 20;
-    if (hasIcon) drawIcon(cv, st.icon, x + 1, y - 1, 16, INK);
-    const lines = wrap(st.h, maxChars, 2);
-    if (lines.join(' ') !== st.h) {
-      // Headline did not fit in two lines: warn on stderr (checked in testing).
-      console.error('HEADLINE OVERFLOW: ' + st.h + ' -> ' + lines.join(' / '));
+// ---- layout ----
+const MX = 24; // page margin
+const CW = 976; // content width
+
+// 1. Header
+hline(MX, 14, CW, INK, 3);
+drawTextC(512, 26, "THE WORLD IN ONE DAY", 7, INK);
+drawTextC(512, 84, "THURSDAY 26 NOVEMBER 2026", 3, RED);
+drawTextC(512, 108, "50 STORIES \u2022 7 REGIONS \u2022 22 DRAWN PICTURES \u2022 DATE-CHECKED", 2, GREY);
+hline(MX, 126, CW, INK, 2);
+
+// 2. World map panel
+frame(MX, 134, CW, 140, INK, 1);
+drawText(MX + 8, 140, "WHERE IT HAPPENED - EVERY STORY ON THE MAP", 2, INK);
+drawText(992 - textWidth("GOLD STAR = FEATURED STORY", 1), 143, "GOLD STAR = FEATURED STORY", 1, GREY);
+drawMap();
+
+// 3. By the numbers
+drawText(MX, 284, "BY THE NUMBERS", 2, INK);
+NUMBERS.forEach(([fig, l1, l2], i) => {
+  const bx = MX + i * 122;
+  frame(bx, 302, 116, 56, LIGHTLINE, 1);
+  const fscale = textWidth(fig, 3) > 104 ? 2 : 3;
+  drawTextC(bx + 58, 308, fig, fscale, RED);
+  drawTextC(bx + 58, 332, l1, 1, INK);
+  drawTextC(bx + 58, 341, l2, 1, INK);
+});
+
+// 4. UTC timeline
+drawText(MX, 368, "THE DAY IN UTC - FIRST REPORTED", 2, INK);
+hline(MX, 390, CW, INK, 2);
+MOMENTS.forEach(([t, label], i) => {
+  const sx = MX + i * 97.6;
+  const cx = sx + 48;
+  drawTextC(cx, 398, t, 2, RED);
+  vline(Math.round(cx), 414, 7, INK, 2);
+  const lines = wrapText(label, 92, 1);
+  lines.slice(0, 2).forEach((ln, j) => drawTextC(cx, 424 + j * 9, ln, 1, INK));
+});
+
+// 5. Fifty stories, four columns, read down each column
+drawText(MX, 456, "50 STORIES - READ DOWN EACH COLUMN", 2, INK);
+drawText(1000 - textWidth("PLACE - SOURCE - REGION", 1), 460, "PLACE - SOURCE - REGION", 1, GREY);
+let overflows = 0;
+const COLW = 240;
+const ROWH = 37;
+const ROWY0 = 478;
+for (let col = 0; col < 4; col++) {
+  const cx0 = MX + col * 244;
+  const count = col < 3 ? 13 : 11;
+  for (let r = 0; r < count; r++) {
+    const s = STORIES[col * 13 + r];
+    const ry = ROWY0 + r * ROWH;
+    const tx = cx0 + (s[6] ? 22 : 0);
+    if (s[6]) drawIcon(s[6], cx0, ry, INK);
+    const lines = wrapText(s[0], COLW - (s[6] ? 22 : 0) - 2, 1);
+    if (lines.length > 2) {
+      overflows++;
+      console.error("headline overflow: " + s[0]);
     }
-    lines.forEach((ln, k) => drawText(cv, ln, tx, y + k * 15, 2, INK));
-    const meta = (st.place + ' - ' + st.src + ' - ' + regionTag(st.region) + (st.claim ? ' - CLAIM' : '')).slice(0, 40);
-    drawText(cv, meta, x, y + 32, 1, GREY);
-  });
+    lines.slice(0, 2).forEach((ln, j) => drawText(tx, ry + j * 9, ln, 1, INK));
+    let meta = s[1] + " - " + s[2] + " - " + REGION_TAG[s[3]];
+    if (s[7]) meta += " - CLAIM";
+    // meta sits below the 18px icon, so it can use the full column width
+    const maxMeta = Math.floor((COLW - 2) / 6);
+    drawText(cx0, ry + 20, meta.slice(0, maxMeta), 1, GREY);
+  }
 }
 
-function drawFooter(cv: Canvas): void {
-  cv.hline(MARGIN, W - MARGIN, 986, INK);
-  drawTextC(
-    cv,
-    'DATE CHECK: EVERY STORY FIRST REPORTED 26 NOV 2026 - CLAIMS MARKED CLAIM',
-    W / 2,
-    994,
-    1,
-    INK,
-  );
-  drawTextC(
-    cv,
-    'SOURCES: BBC REUTERS AP AFP AL JAZEERA GUARDIAN CNBC EURONEWS YONHAP NPR ESA CBC',
-    W / 2,
-    1004,
-    1,
-    GREY,
-  );
-}
+// 6. Footer
+hline(MX, 966, CW, INK, 2);
+drawTextC(512, 976, "DATE CHECK: EVERY STORY FIRST REPORTED 26 NOV 2026 - CLAIMS MARKED CLAIM", 2, INK);
+drawTextC(
+  512,
+  998,
+  "SOURCES: BBC REUTERS AP AFP AL JAZEERA GUARDIAN CNBC EURONEWS YONHAP NPR ESA CBC",
+  1,
+  GREY
+);
 
-function main(): void {
-  const cv = new Canvas(W, H, PAPER as RGB);
-  drawHeader(cv);
-  drawMap(cv);
-  drawNumbers(cv);
-  drawTimeline(cv);
-  drawStories(cv);
-  drawFooter(cv);
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  mkdirSync(outDir, { recursive: true });
-  writeFileSync(join(outDir, 'entry.png'), encodePNG(cv.buf, W, H));
-  console.log('wrote entry.png: ' + STORIES.length + ' stories, ' + STORIES.filter((s) => s.icon !== '').length + ' drawn pictures');
-}
-
-main();
+// ---- write output ----
+const pictures = STORIES.filter((s) => s[6]).length;
+fs.mkdirSync(OUT_DIR, { recursive: true });
+fs.writeFileSync(OUT_DIR + "/entry.png", encodePng(px, W, H));
+console.log("wrote entry.png: " + STORIES.length + " stories, " + pictures + " drawn pictures");
+if (overflows > 0) console.error("headline overflows: " + overflows);
